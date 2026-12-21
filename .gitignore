@@ -226,3 +226,4 @@ __marimo__/
 
 # DB
 chroma_db/
+data/
