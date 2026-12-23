@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from loader import extract_python_content, load_docs
+from loader import extract_python_content, load_docs, strip_mdx_tags
 
 
 @pytest.fixture
@@ -48,6 +48,66 @@ def test_extract_removes_marker_at_end_of_text_without_newline():
     assert extract_python_content(text) == "Intro\n"
 
 
+def test_strip_mdx_removes_opening_and_closing_tag_lines():
+    text = "Intro\n<Note>\nText\n</Note>\n"
+
+    assert strip_mdx_tags(text) == "Intro\nText\n"
+
+
+def test_strip_mdx_keeps_blank_lines_between_paragraphs():
+    text = "First paragraph.\n\n<Note>\nSecond paragraph.\n</Note>\n"
+
+    assert strip_mdx_tags(text) == "First paragraph.\n\nSecond paragraph.\n"
+
+
+def test_strip_mdx_replaces_tag_with_its_title():
+    text = '<Accordion title="Example: using Redis store">\nBody\n</Accordion>\n'
+
+    assert strip_mdx_tags(text) == "Example: using Redis store\nBody\n"
+
+
+def test_strip_mdx_keeps_title_and_drops_other_attributes():
+    text = '<Card title="Persistence" icon="database" href="/oss/langgraph/persistence">\n'
+
+    assert strip_mdx_tags(text) == "Persistence\n"
+
+
+def test_strip_mdx_keeps_tooltip_text_after_its_content():
+    text = '| State inspection | <Tooltip tip="Available for the current invocation only.">⚠️</Tooltip> | ✅ |\n'
+
+    assert strip_mdx_tags(text) == "| State inspection | ⚠️ (Available for the current invocation only.) | ✅ |\n"
+
+
+def test_strip_mdx_removes_self_closing_tag_line():
+    text = "Intro\n<AgenticRagSetupEnvPy />\nOutro\n"
+
+    assert strip_mdx_tags(text) == "Intro\nOutro\n"
+
+
+def test_strip_mdx_removes_tag_inside_text_line():
+    text = '- <Icon icon="link" /> [Handling interrupts](#interrupts): Pair IDs\n'
+
+    assert strip_mdx_tags(text) == "- [Handling interrupts](#interrupts): Pair IDs\n"
+
+
+def test_strip_mdx_handles_indented_tags():
+    text = '  <Tab title="Async">\n  Text\n  </Tab>\n'
+
+    assert strip_mdx_tags(text) == "  Async\n  Text\n"
+
+
+def test_strip_mdx_keeps_tags_inside_code_block():
+    text = "```tsx\n<Tab>\n  <Note />\n</Tab>\n```\n"
+
+    assert strip_mdx_tags(text) == text
+
+
+def test_strip_mdx_keeps_lowercase_html_tags():
+    text = '<div>\n<a id="checkpoints" />\n</div>\n'
+
+    assert strip_mdx_tags(text) == text
+
+
 def test_load_docs_builds_title_and_source_for_nested_page(docs_dir):
     write_page(docs_dir, "errors/MISSING_CHECKPOINTER.mdx", "MISSING_CHECKPOINTER", "Error text\n")
 
@@ -85,3 +145,11 @@ def test_load_docs_reads_file_with_windows_line_endings(docs_dir):
     [doc] = load_docs(docs_dir)
 
     assert (doc.metadata["title"], doc.page_content) == ("Overview", "Text")
+
+
+def test_load_docs_content_excludes_mdx_tags(docs_dir):
+    write_page(docs_dir, "interrupts.mdx", "Interrupts", "Intro\n<Tip>\nUse a checkpointer.\n</Tip>\n")
+
+    [doc] = load_docs(docs_dir)
+
+    assert doc.page_content == "Intro\nUse a checkpointer."
