@@ -29,6 +29,10 @@ def build_llm(model: str) -> ChatOllama:
     return ChatOllama(model=model, temperature=0, reasoning="low", num_ctx=NUM_CTX)
 
 
+def build_grader_llm(model: str) -> ChatOllama:
+    return ChatOllama(model=model, temperature=0, num_ctx=NUM_CTX)
+
+
 def format_query(question: str) -> str:
     # Qwen3 embeddings expect an instruction on queries only; documents are indexed without it.
     return f"Instruct: {QUERY_TASK}\nQuery:{question}"
@@ -102,8 +106,9 @@ def main() -> None:
     load_dotenv()
     store = open_store(PERSIST_DIR, COLLECTION_NAME, OllamaEmbeddings(model=os.environ["EMBEDDING_MODEL"]))
     retriever = store.as_retriever(search_kwargs={"k": TOP_K})
-    llm = build_llm(os.environ["CHAT_MODEL"])
-    chain = build_rag_chain(retriever, llm, build_grader(llm))
+    grader = build_grader(build_grader_llm(os.environ["GRADER_MODEL"]))
+    chat = build_llm(os.environ["CHAT_MODEL"])
+    chain = build_rag_chain(retriever, chat, grader)
     asyncio.run(print_answer(chain, args.question))
 
 

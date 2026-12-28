@@ -10,7 +10,7 @@ from langchain_core.runnables import Runnable, RunnableLambda
 from pydantic import Field
 
 from grader import Grade
-from rag import NO_ANSWER, build_llm, build_rag_chain, format_query, unique_sources
+from rag import NO_ANSWER, build_grader_llm, build_llm, build_rag_chain, format_query, unique_sources
 
 INTERRUPTS_URL = "https://docs.langchain.com/oss/python/langgraph/interrupts"
 STREAMING_URL = "https://docs.langchain.com/oss/python/langgraph/streaming"
@@ -189,3 +189,9 @@ def test_grader_failure_stops_the_chain(retriever):
 def test_llm_has_explicit_context_window():
     # Ollama's default here is 4096 tokens for the prompt and the answer together.
     assert build_llm("any-model").num_ctx == 8192
+    assert build_grader_llm("any-model").num_ctx == 8192
+
+
+def test_grader_llm_does_not_request_thinking():
+    # Small models such as llama3.2 have no thinking mode.
+    assert build_grader_llm("any-model").reasoning is None
