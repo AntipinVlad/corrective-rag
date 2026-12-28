@@ -10,11 +10,25 @@ from langchain_core.runnables import Runnable, RunnableLambda
 from pydantic import Field
 
 from grader import Grade
-from rag import NO_ANSWER, build_grader_llm, build_llm, build_rag_chain, format_query, unique_sources
+from rag import (
+    NO_ANSWER,
+    UNSUPPORTED_NOTICE,
+    WEB_NOTICE,
+    build_grader_llm,
+    build_llm,
+    build_rag_chain,
+    format_query,
+    print_answer,
+    unique_sources,
+)
 
 INTERRUPTS_URL = "https://docs.langchain.com/oss/python/langgraph/interrupts"
 STREAMING_URL = "https://docs.langchain.com/oss/python/langgraph/streaming"
 QUESTION = "How do I pause a graph?"
+WEB_QUESTION = "How do I deploy a LangGraph app to AWS Lambda?"
+WEB_QUERY = "LangGraph deploy AWS Lambda"
+BLOG_URL = "https://example.com/langgraph-lambda"
+GUIDE_URL = "https://example.org/guide"
 
 
 class RecordingRetriever(BaseRetriever):
@@ -58,8 +72,34 @@ def grader_rejecting(*rejected: str) -> Runnable[dict[str, str], Grade]:
 ACCEPT_ALL = grader_rejecting()
 
 
+def _unexpected_call(data: object) -> None:
+    raise AssertionError(f"This question must not go to the web: {data}")
+
+
+OFFLINE = RunnableLambda(_unexpected_call)
+
+
 def ask(retriever: BaseRetriever, llm: FakeListChatModel, grader: Runnable[dict[str, str], Grade] = ACCEPT_ALL) -> dict:
-    return asyncio.run(build_rag_chain(retriever, llm, grader).ainvoke(QUESTION))
+    return asyncio.run(build_rag_chain(retriever, llm, grader, OFFLINE, OFFLINE).ainvoke(QUESTION))
+
+
+WEB_DOCS = [make_doc("Use a container image.", BLOG_URL), make_doc("Buy our course.", GUIDE_URL)]
+
+
+def build_web_chain(
+    retriever: RecordingRetriever, llm: FakeListChatModel, *rejected: str, web_docs: list[Document] = WEB_DOCS
+) -> Runnable[str, dict]:
+    """Chain whose knowledge base has nothing relevant, so it falls back to `web_docs`."""
+    def rewrite(data: dict[str, str]) -> str:
+        assert data["question"] == WEB_QUESTION
+        return WEB_QUERY
+
+    def web_search(query: str) -> list[Document]:
+        assert query == WEB_QUERY
+        return web_docs
+
+    grader = grader_rejecting(*(doc.page_content for doc in retriever.docs), *rejected)
+    return build_rag_chain(retriever, llm, grader, RunnableLambda(rewrite), RunnableLambda(web_search))
 
 
 def test_format_query_adds_qwen3_instruction():
@@ -116,7 +156,7 @@ def test_refusal_has_no_sources(retriever, refusal):
 
 
 def test_answer_is_streamed_in_parts_before_sources(retriever):
-    chain = build_rag_chain(retriever, FakeListChatModel(responses=["Use interrupt()."]), ACCEPT_ALL)
+    chain = build_rag_chain(retriever, FakeListChatModel(responses=["Use interrupt()."]), ACCEPT_ALL, OFFLINE, OFFLINE)
 
     async def collect() -> list[dict]:
         return [chunk async for chunk in chain.astream(QUESTION)]
@@ -184,6 +224,123 @@ def test_grader_failure_stops_the_chain(retriever):
     with pytest.raises(ValueError, match="broken grade"):
         ask(retriever, llm, RunnableLambda(fail_on_one))
     assert llm.prompts == []
+
+
+def test_web_results_answer_a_library_question_missing_from_the_docs(retriever):
+    llm = RecordingChatModel(responses=["Package it as an image."])
+
+    result = asyncio.run(build_web_chain(retriever, llm).ainvoke(WEB_QUESTION))
+
+    human_message = llm.prompts[0][-1].content
+    assert "Use a container image." in human_message
+    assert WEB_QUESTION in human_message
+    assert retriever.docs[0].page_content not in human_message
+    assert result["answer"] == "Package it as an image."
+    assert result["sources"] == [BLOG_URL, GUIDE_URL]
+    assert result["from_web"] is True
+
+
+def test_rejected_web_result_reaches_neither_model_nor_sources(retriever):
+    llm = RecordingChatModel(responses=["Package it as an image."])
+
+    result = asyncio.run(build_web_chain(retriever, llm, "Buy our course.").ainvoke(WEB_QUESTION))
+
+    assert "Buy our course." not in llm.prompts[0][-1].content
+    assert result["sources"] == [BLOG_URL]
+
+
+@pytest.mark.parametrize("web_docs", [[], [make_doc("Buy our course.", GUIDE_URL)]])
+def test_no_relevant_web_results_gives_refusal_without_calling_model(retriever, web_docs):
+    llm = RecordingChatModel(responses=["Invented answer."])
+
+    result = asyncio.run(build_web_chain(retriever, llm, "Buy our course.", web_docs=web_docs).ainvoke(WEB_QUESTION))
+
+    assert result["answer"] == NO_ANSWER
+    assert result["sources"] == []
+    assert llm.prompts == []
+
+
+def test_answer_from_the_docs_does_not_go_to_the_web(retriever):
+    chain = build_rag_chain(retriever, FakeListChatModel(responses=["Use an image."]), ACCEPT_ALL, OFFLINE, OFFLINE)
+
+    result = asyncio.run(chain.ainvoke(WEB_QUESTION))
+
+    assert result["answer"] == "Use an image."
+    assert result["from_web"] is False
+
+
+def test_printed_web_answer_says_it_is_not_from_the_docs(retriever, capsys):
+    chain = build_web_chain(retriever, FakeListChatModel(responses=["Package it as an image."]))
+
+    asyncio.run(print_answer(chain, WEB_QUESTION))
+
+    printed = capsys.readouterr().out
+    assert "Package it as an image." in printed
+    assert WEB_NOTICE in printed
+    assert BLOG_URL in printed
+
+
+def test_printed_docs_answer_has_no_web_notice(retriever, capsys):
+    chain = build_rag_chain(retriever, FakeListChatModel(responses=["Use interrupt()."]), ACCEPT_ALL, OFFLINE, OFFLINE)
+
+    asyncio.run(print_answer(chain, QUESTION))
+
+    printed = capsys.readouterr().out
+    assert WEB_NOTICE not in printed
+    assert INTERRUPTS_URL in printed
+
+
+def test_printed_refusal_after_web_search_has_no_web_notice(retriever, capsys):
+    chain = build_web_chain(retriever, FakeListChatModel(responses=[NO_ANSWER]))
+
+    asyncio.run(print_answer(chain, WEB_QUESTION))
+
+    assert capsys.readouterr().out.strip() == NO_ANSWER
+
+
+def test_code_missing_from_the_sources_is_returned_with_the_answer(retriever):
+    result = ask(retriever, FakeListChatModel(responses=["Call `interrupt()`, then `graph.resume()`."]))
+
+    assert result["unsupported"] == ["graph.resume()"]
+
+
+def test_code_found_only_in_a_rejected_chunk_is_unsupported(retriever):
+    llm = FakeListChatModel(responses=["Call `interrupt()`."])
+
+    result = ask(retriever, llm, grader_rejecting(retriever.docs[0].page_content))
+
+    assert result["unsupported"] == ["interrupt()"]
+
+
+def test_warning_about_unsupported_code_is_printed_above_the_answer(retriever, capsys):
+    answer = "Call `interrupt()`, then `graph.resume()`."
+    chain = build_rag_chain(retriever, FakeListChatModel(responses=[answer]), ACCEPT_ALL, OFFLINE, OFFLINE)
+
+    asyncio.run(print_answer(chain, QUESTION))
+
+    printed = capsys.readouterr().out
+    assert printed.index(UNSUPPORTED_NOTICE) < printed.index("- graph.resume()") < printed.index(answer)
+
+
+def test_supported_answer_is_printed_without_a_warning(retriever, capsys):
+    llm = FakeListChatModel(responses=["Call `interrupt()`."])
+    chain = build_rag_chain(retriever, llm, ACCEPT_ALL, OFFLINE, OFFLINE)
+
+    asyncio.run(print_answer(chain, QUESTION))
+
+    printed = capsys.readouterr().out
+    assert "Call `interrupt()`." in printed
+    assert UNSUPPORTED_NOTICE not in printed
+
+
+def test_progress_is_shown_separately_from_the_answer(retriever, capsys):
+    chain = build_web_chain(retriever, FakeListChatModel(responses=["Package it as an image."]))
+
+    asyncio.run(print_answer(chain, WEB_QUESTION))
+
+    printed = capsys.readouterr()
+    assert printed.err.splitlines() == ["Searching the docs...", "Searching the web...", "Writing the answer..."]
+    assert "..." not in printed.out
 
 
 def test_llm_has_explicit_context_window():
