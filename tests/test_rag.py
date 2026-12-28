@@ -6,8 +6,10 @@ from langchain_core.documents import Document
 from langchain_core.language_models import FakeListChatModel
 from langchain_core.messages import BaseMessage
 from langchain_core.retrievers import BaseRetriever
+from langchain_core.runnables import Runnable, RunnableLambda
 from pydantic import Field
 
+from grader import Grade
 from rag import NO_ANSWER, build_llm, build_rag_chain, format_query, unique_sources
 
 INTERRUPTS_URL = "https://docs.langchain.com/oss/python/langgraph/interrupts"
@@ -45,8 +47,19 @@ def retriever():
     ])
 
 
-def ask(retriever: BaseRetriever, llm: FakeListChatModel) -> dict:
-    return asyncio.run(build_rag_chain(retriever, llm).ainvoke(QUESTION))
+def grader_rejecting(*rejected: str) -> Runnable[dict[str, str], Grade]:
+    """Grader that says "no" to the listed excerpts and "yes" to all others."""
+    def grade(data: dict[str, str]) -> Grade:
+        return Grade(reason="test", relevant="no" if data["excerpt"] in rejected else "yes")
+
+    return RunnableLambda(grade)
+
+
+ACCEPT_ALL = grader_rejecting()
+
+
+def ask(retriever: BaseRetriever, llm: FakeListChatModel, grader: Runnable[dict[str, str], Grade] = ACCEPT_ALL) -> dict:
+    return asyncio.run(build_rag_chain(retriever, llm, grader).ainvoke(QUESTION))
 
 
 def test_format_query_adds_qwen3_instruction():
@@ -68,7 +81,7 @@ def test_retriever_receives_question_with_instruction(retriever):
     assert retriever.queries == [format_query(QUESTION)]
 
 
-def test_model_receives_all_chunks_and_original_question(retriever):
+def test_model_receives_all_relevant_chunks_and_original_question(retriever):
     llm = RecordingChatModel(responses=["Use interrupt()."])
 
     ask(retriever, llm)
@@ -103,7 +116,7 @@ def test_refusal_has_no_sources(retriever, refusal):
 
 
 def test_answer_is_streamed_in_parts_before_sources(retriever):
-    chain = build_rag_chain(retriever, FakeListChatModel(responses=["Use interrupt()."]))
+    chain = build_rag_chain(retriever, FakeListChatModel(responses=["Use interrupt()."]), ACCEPT_ALL)
 
     async def collect() -> list[dict]:
         return [chunk async for chunk in chain.astream(QUESTION)]
@@ -114,6 +127,63 @@ def test_answer_is_streamed_in_parts_before_sources(retriever):
     assert len(answer_parts) > 1
     assert "".join(answer_parts) == "Use interrupt()."
     assert chunks[-1] == {"sources": [INTERRUPTS_URL, STREAMING_URL]}
+
+
+def test_grader_receives_original_question_with_each_chunk(retriever):
+    graded: list[dict[str, str]] = []
+
+    def grade(data: dict[str, str]) -> Grade:
+        graded.append(data)
+        return Grade(reason="test", relevant="yes")
+
+    ask(retriever, FakeListChatModel(responses=["Use interrupt()."]), RunnableLambda(grade))
+
+    assert sorted(data["excerpt"] for data in graded) == sorted(doc.page_content for doc in retriever.docs)
+    assert {data["question"] for data in graded} == {QUESTION}
+
+
+def test_rejected_chunk_reaches_neither_model_nor_sources(retriever):
+    llm = RecordingChatModel(responses=["Use interrupt()."])
+    rejected = retriever.docs[2].page_content
+
+    result = ask(retriever, llm, grader_rejecting(rejected))
+
+    human_message = llm.prompts[0][-1].content
+    assert rejected not in human_message
+    assert retriever.docs[0].page_content in human_message
+    assert result["sources"] == [INTERRUPTS_URL]
+
+
+def test_result_keeps_all_chunks_with_their_grades(retriever):
+    result = ask(retriever, FakeListChatModel(responses=["Use interrupt()."]),
+                 grader_rejecting(retriever.docs[1].page_content))
+
+    assert result["docs"] == retriever.docs
+    assert [grade.relevant for grade in result["grades"]] == ["yes", "no", "yes"]
+    assert result["relevant_docs"] == [retriever.docs[0], retriever.docs[2]]
+
+
+def test_no_relevant_chunks_gives_refusal_without_calling_model(retriever):
+    llm = RecordingChatModel(responses=["Invented answer."])
+
+    result = ask(retriever, llm, grader_rejecting(*(doc.page_content for doc in retriever.docs)))
+
+    assert result["answer"] == NO_ANSWER
+    assert result["sources"] == []
+    assert llm.prompts == []
+
+
+def test_grader_failure_stops_the_chain(retriever):
+    llm = RecordingChatModel(responses=["Use interrupt()."])
+
+    def fail_on_one(data: dict[str, str]) -> Grade:
+        if data["excerpt"] == retriever.docs[1].page_content:
+            raise ValueError("broken grade")
+        return Grade(reason="test", relevant="yes")
+
+    with pytest.raises(ValueError, match="broken grade"):
+        ask(retriever, llm, RunnableLambda(fail_on_one))
+    assert llm.prompts == []
 
 
 def test_llm_has_explicit_context_window():
